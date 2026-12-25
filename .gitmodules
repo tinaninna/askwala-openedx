@@ -1,0 +1,15 @@
+[submodule "openedx-platform"]
+	path = openedx-platform
+	url = https://github.com/openedx/openedx-platform.git
+[submodule "mfe/frontend-template-site"]
+	path = mfe/frontend-template-site
+	url = https://github.com/openedx/frontend-template-site.git
+[submodule "mfe/frontend-app-authoring"]
+	path = mfe/frontend-app-authoring
+	url = https://github.com/openedx/frontend-app-authoring.git
+[submodule "mfe/frontend-app-learning"]
+	path = mfe/frontend-app-learning
+	url = https://github.com/openedx/frontend-app-learning.git
+[submodule "mfe/frontend-app-learner-dashboard"]
+	path = mfe/frontend-app-learner-dashboard
+	url = https://github.com/openedx/frontend-app-learner-dashboard.git

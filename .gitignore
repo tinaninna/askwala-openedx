@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Local secrets and configuration
+.env
+.env.*
+!.env.example
+config/*
+!config/README.md
+!config/*.example
+
+# Runtime data
+data/
+logs/
+run/
+
+# Generated static files
+staticfiles/
+
+# MFE dependencies and build output
+node_modules/
+dist/
+build/
+coverage/
+
+# Editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.log
+*.pid

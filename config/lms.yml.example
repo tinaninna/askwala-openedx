@@ -1,0 +1,10 @@
+LMS_ROOT_URL: "http://localhost:18000"
+LMS_INTERNAL_ROOT_URL: "http://localhost:18000"
+CMS_ROOT_URL: "http://localhost:18010"
+MEDIA_ROOT: "/home/YOUR_USER/openedx-dev/data/media"
+CELERY_BROKER_TRANSPORT: "redis"
+CELERY_BROKER_HOSTNAME: "localhost"
+CELERY_BROKER_USER: ""
+CELERY_BROKER_PASSWORD: ""
+CELERY_BROKER_VHOST: "0"
+CELERY_BROKER_USE_SSL: false

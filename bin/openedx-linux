@@ -1,0 +1,309 @@
+
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+BASE="$HOME/openedx-dev"
+PLATFORM="$BASE/openedx-platform"
+MFE="$BASE/mfe"
+MONGO_DISTRO="${OPENEDX_MONGO_DISTRO:-Ubuntu-22.04}"
+LOGS="$BASE/logs"
+PIDS="$BASE/run"
+VENV="$PLATFORM/.venv"
+
+mkdir -p "$LOGS" "$PIDS"
+
+# Load Node Version Manager for non-interactive launches.
+if [[ -s "$HOME/.nvm/nvm.sh" ]]; then
+    source "$HOME/.nvm/nvm.sh"
+fi
+
+start_process() {
+    local name="$1"
+    local directory="$2"
+    local command="$3"
+    local pidfile="$PIDS/$name.pid"
+
+    if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+        echo "[RUNNING] $name (PID $(cat "$pidfile"))"
+        return
+    fi
+
+    rm -f "$pidfile"
+
+    (
+        cd "$directory"
+        nohup bash -lc "$command" \
+            > "$LOGS/$name.log" 2>&1 &
+        echo $! > "$pidfile"
+    )
+
+    sleep 2
+
+    if kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+        echo "[STARTED] $name"
+    else
+        echo "[FAILED] $name — check $LOGS/$name.log"
+        rm -f "$pidfile"
+    fi
+}
+
+stop_process() {
+    local name="$1"
+    local pidfile="$PIDS/$name.pid"
+
+    if [[ -f "$pidfile" ]]; then
+        local pid
+        pid="$(cat "$pidfile")"
+
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            echo "[STOPPED] $name"
+        else
+            echo "[NOT RUNNING] $name"
+        fi
+
+        rm -f "$pidfile"
+    else
+        echo "[NOT RUNNING] $name"
+    fi
+}
+
+show_urls() {
+    echo
+    echo "Open edX application URLs"
+    echo "--------------------------------------"
+    echo "LMS:                http://localhost:18000"
+    echo "LMS Admin:          http://localhost:18000/admin/"
+    echo "Studio:             http://localhost:18010"
+    echo "Studio Admin:       http://localhost:18010/admin/"
+    echo "Course Authoring:   http://localhost:2001/authoring/home"
+    echo "Learning:           http://localhost:2000/learning/"
+    echo "Learner Dashboard:  http://localhost:1996/learner-dashboard/"
+    echo "Static files:       http://localhost:18001/"
+    echo "--------------------------------------"
+}
+
+start_all() {
+    echo "Starting Open edX services..."
+
+    echo "Starting MongoDB in Ubuntu-22.04..."
+    powershell.exe -NoProfile -NonInteractive -Command "Set-Location C:\; wsl.exe -d '$MONGO_DISTRO' -u root -- systemctl start mongod; exit \$LASTEXITCODE"
+
+    sudo service mysql start
+    sudo service redis-server start
+    sudo service memcached start
+
+    echo
+    echo "Starting LMS and Studio..."
+
+    start_process lms "$PLATFORM" \
+        "source '$VENV/bin/activate' && export PYTHONPATH='$BASE':\$PYTHONPATH DJANGO_SETTINGS_MODULE=settings.lms LMS_CFG='$BASE/config/lms.yml' && exec ./manage.py lms runserver 127.0.0.1:18000 --noreload"
+
+    start_process cms "$PLATFORM" \
+        "source '$VENV/bin/activate' && export PYTHONPATH='$BASE':\$PYTHONPATH DJANGO_SETTINGS_MODULE=settings.cms CMS_CFG='$BASE/config/cms.yml' && exec ./manage.py cms runserver 127.0.0.1:18010 --noreload"
+
+    echo
+    echo "Starting frontend applications..."
+
+    start_process authoring "$MFE/frontend-app-authoring" \
+        "export MFE_CONFIG_API_URL=http://localhost:18000/api/mfe_config/v1 PUBLIC_PATH=/authoring/ && exec npm start -- --host localhost"
+
+    start_process learning "$MFE/frontend-app-learning" \
+        "export MFE_CONFIG_API_URL=http://localhost:18000/api/mfe_config/v1 PUBLIC_PATH=/learning/ && exec npm start -- --host localhost"
+
+    start_process dashboard "$MFE/frontend-app-learner-dashboard" \
+        "export MFE_CONFIG_API_URL=http://localhost:18000/api/mfe_config/v1 PUBLIC_PATH=/learner-dashboard/ && exec npm start -- --host localhost"
+
+    echo
+    echo "Starting static file server..."
+
+    start_process static "$BASE" \
+        "exec python3 -m http.server 18001 --bind 127.0.0.1 --directory '$BASE/staticfiles'"
+
+    show_urls
+}
+
+stop_all() {
+    echo "Stopping all Open edX applications..."
+
+    local pgid=""
+    local pid current_pgid own_pgid app
+    local -a apps=(static dashboard learning authoring cms lms)
+
+    # Identify the shared application process group.
+    for app in "${apps[@]}"; do
+        local pidfile="$PIDS/$app.pid"
+
+        if [[ -f "$pidfile" ]]; then
+            pid="$(cat "$pidfile")"
+
+            if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+                current_pgid="$(ps -o pgid= -p "$pid" | tr -d '[:space:]')"
+
+                if [[ -z "$current_pgid" ]]; then
+                    echo "[ERROR] Cannot identify process group."
+                    return 1
+                fi
+
+                if [[ -z "$pgid" ]]; then
+                    pgid="$current_pgid"
+                elif [[ "$pgid" != "$current_pgid" ]]; then
+                    echo "[ERROR] Applications have different process groups."
+                    echo "Refusing to terminate an unexpected group."
+                    return 1
+                fi
+            fi
+        fi
+    done
+
+    if [[ -n "$pgid" ]]; then
+        own_pgid="$(ps -o pgid= -p $$ | tr -d '[:space:]')"
+
+        if [[ "$pgid" == "$own_pgid" ]]; then
+            echo "[ERROR] Refusing to terminate this shell."
+            return 1
+        fi
+
+        echo "Stopping application process group $pgid..."
+        kill -TERM -- "-$pgid" 2>/dev/null || true
+
+        for ((i = 0; i < 10; i++)); do
+            if ! kill -0 -- "-$pgid" 2>/dev/null; then
+                break
+            fi
+            sleep 1
+        done
+
+        if kill -0 -- "-$pgid" 2>/dev/null; then
+            echo "Forcing remaining application processes to stop..."
+            kill -KILL -- "-$pgid" 2>/dev/null || true
+        fi
+    else
+        echo "No active application process group found."
+    fi
+
+    # Remove application PID files.
+    for app in "${apps[@]}"; do
+        rm -f "$PIDS/$app.pid"
+    done
+
+    echo
+    echo "Stopping MySQL, Redis and Memcached..."
+    sudo service mysql stop
+    sudo service redis-server stop
+    sudo service memcached stop
+
+    echo
+    echo "Stopping MongoDB in Ubuntu-22.04..."
+    powershell.exe -NoProfile -NonInteractive -Command "Set-Location C:\; wsl.exe -d '$MONGO_DISTRO' -u root -- systemctl stop mongod; exit \$LASTEXITCODE"
+
+    echo
+    echo "[DONE] All Open edX applications and supporting services stopped."
+}
+
+
+check_status() {
+    echo
+    echo "Open edX application status"
+    echo "--------------------------------------"
+
+    local name port
+    while read -r name port; do
+        if ss -ltnH "sport = :$port" | grep -q .; then
+            printf "[RUNNING]     %-18s port %s\n" "$name" "$port"
+        else
+            printf "[NOT RUNNING] %-18s port %s\n" "$name" "$port"
+        fi
+    done <<'EOF'
+LMS 18000
+Studio 18010
+Authoring 2001
+Learning 2000
+Dashboard 1996
+Static 18001
+EOF
+
+    echo "--------------------------------------"
+}
+
+show_logs() {
+    local follow=false
+    local app=""
+
+    if [[ "${1:-}" == "-f" ]]; then
+        follow=true
+        app="${2:-}"
+    else
+        app="${1:-}"
+    fi
+
+    local files=()
+
+    if [[ -n "$app" ]]; then
+        case "$app" in
+            lms|cms|authoring|learning|dashboard|static)
+                files+=("$LOGS/$app.log")
+                ;;
+            *)
+                echo "Unknown application: $app"
+                echo "Use: lms, cms, authoring, learning, dashboard, static"
+                return 1
+                ;;
+        esac
+    else
+        for name in lms cms authoring learning dashboard static; do
+            files+=("$LOGS/$name.log")
+        done
+    fi
+
+    for file in "${files[@]}"; do
+        if [[ ! -f "$file" ]]; then
+            echo "[LOG NOT FOUND] $file"
+            return 1
+        fi
+    done
+
+    if [[ "$follow" == true ]]; then
+        tail -f "${files[@]}"
+    else
+        for file in "${files[@]}"; do
+            echo
+            echo "========== $(basename "$file") =========="
+            tail -30 "$file"
+        done
+    fi
+}
+
+
+
+case "${1:-}" in
+    start)
+        start_all
+        ;;
+    stop)
+        stop_all
+        ;;
+    status)
+        check_status
+        ;;
+    urls)
+        show_urls
+        ;;
+    logs)
+        shift
+        show_logs "$@"
+        ;;
+    *)
+        echo "Usage: openedx {start|stop|status|urls|logs}"
+        echo
+        echo "Examples:"
+        echo "  openedx start"
+        echo "  openedx stop"
+        echo "  openedx status"
+        echo "  openedx urls"
+        echo "  openedx logs"
+        echo "  openedx logs lms"
+        echo "  openedx logs -f lms"
+        exit 1
+        ;;
+esac
